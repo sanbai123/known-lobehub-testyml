@@ -1,0 +1,161 @@
+name: Test CI
+
+# Mirror adaptation of lobehub/lobehub .github/workflows/test.yml.
+# The "Upload coverage to Codecov" step (name, if, env and the whole run block,
+# including the shell sink lines) is copied verbatim from upstream.
+# Adaptations: only the jobs needed for the sink are kept; the scope job is
+# reduced to the mode=full gate that upstream derives from changed package.json
+# files; lint / test-app / other jobs are dropped.
+
+on:
+  pull_request:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  scope:
+    name: Scope
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+      packages: ${{ steps.scope.outputs.packages }}
+      coverage_packages: ${{ steps.scope.outputs.coverage_packages }}
+      plain_packages: ${{ steps.scope.outputs.plain_packages }}
+    steps:
+      - name: Checkout
+        env:
+          REF_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          git init .
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          git fetch --no-tags --depth=2 origin "${REF_SHA}"
+          git checkout --force FETCH_HEAD
+
+      - name: Decide what to test
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed=$(git diff --name-only "${BASE_SHA}" "${HEAD_SHA}")
+          echo "changed files: $changed"
+          if echo "$changed" | grep -q 'package\.json'; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=affected" >> "$GITHUB_OUTPUT"
+          fi
+          echo "packages=true" >> "$GITHUB_OUTPUT"
+          echo "coverage_packages=@lobehub/ui" >> "$GITHUB_OUTPUT"
+          echo "plain_packages=" >> "$GITHUB_OUTPUT"
+
+  test-packages:
+    needs: scope
+    if: needs.scope.outputs.packages == 'true'
+    runs-on: ubuntu-latest
+    name: Test Packages
+    env:
+      COVERAGE_PACKAGES: ${{ needs.scope.outputs.coverage_packages }}
+      PLAIN_PACKAGES: ${{ needs.scope.outputs.plain_packages }}
+
+    steps:
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() && needs.scope.outputs.mode == 'full' }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          curl -Os https://cli.codecov.io/latest/linux/codecov
+          chmod +x codecov
+
+          # Build common args
+          COMMON_ARGS="--git-service github"
+
+          # PR args setup
+          if [ "${{ github.event_name }}" == "pull_request" ]; then
+            COMMON_ARGS="$COMMON_ARGS --pr ${{ github.event.pull_request.number }}"
+            COMMON_ARGS="$COMMON_ARGS --sha ${{ github.event.pull_request.head.sha }}"
+            # Fork PR needs username:branch format for tokenless upload
+            if [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+              COMMON_ARGS="$COMMON_ARGS --branch ${{ github.event.pull_request.head.label }}"
+            else
+              COMMON_ARGS="$COMMON_ARGS --branch ${{ github.event.pull_request.head.ref }}"
+            fi
+          fi
+
+          # Token (if available)
+          if [ -n "$CODECOV_TOKEN" ]; then
+            COMMON_ARGS="$COMMON_ARGS -t $CODECOV_TOKEN"
+          fi
+
+          upload_coverage() {
+            local dir="$1"
+            local flag="$2"
+
+            echo "Uploading coverage for $dir as $flag..."
+            ./codecov upload-coverage \
+              $COMMON_ARGS \
+              --file "./packages/$dir/coverage/lcov.info" \
+              --flag "$flag" \
+              --disable-search
+          }
+
+          pids=()
+          labels=()
+          failed=0
+
+          reap_one() {
+            local pid="${pids[0]}"
+            local label="${labels[0]}"
+
+            if wait "$pid"; then
+              echo "Coverage upload completed for $label."
+            else
+              echo "::error::Coverage upload failed for $label."
+              failed=1
+            fi
+
+            pids=("${pids[@]:1}")
+            labels=("${labels[@]:1}")
+          }
+
+          for lcov in packages/*/coverage/lcov.info packages/*/*/coverage/lcov.info; do
+            [ -f "$lcov" ] || continue
+            dir="${lcov#packages/}"
+            dir="${dir%/coverage/lcov.info}"
+            if [ -f "./packages/$dir/coverage/lcov.info" ]; then
+              flag="packages/$dir"
+
+              case "$dir" in
+                builtin-tool-*)
+                  flag="builtin-tools"
+                  ;;
+                locales|env|device-gateway-client)
+                  echo "Skipping Codecov upload for $dir."
+                  continue
+                  ;;
+              esac
+
+              while [ "${#pids[@]}" -ge 4 ]; do
+                reap_one
+              done
+
+              upload_coverage "$dir" "$flag" &
+              pids+=("$!")
+              labels+=("$dir")
+            fi
+          done
+
+          while [ "${#pids[@]}" -gt 0 ]; do
+            reap_one
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
